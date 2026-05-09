@@ -6,7 +6,6 @@ import logging
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.typing import ConfigType
 from homeassistant.components.frontend import async_register_built_in_panel
-from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN, PANEL_TITLE, PANEL_ICON, PANEL_URL
 
@@ -15,9 +14,8 @@ _LOGGER = logging.getLogger(__name__)
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the HA Update Manager integration."""
-
-    # Register the sidebar panel
-    hass.components.frontend.async_register_built_in_panel(
+    async_register_built_in_panel(
+        hass,
         component_name="custom",
         sidebar_title=PANEL_TITLE,
         sidebar_icon=PANEL_ICON,

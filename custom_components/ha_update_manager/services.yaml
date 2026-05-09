@@ -1,0 +1,19 @@
+fetch_updates:
+  name: Fetch updates
+  description: Returns all pending update entities.
+
+install_updates:
+  name: Install updates
+  description: Installs a list of update entity IDs.
+  fields:
+    entity_ids:
+      name: Entity IDs
+      description: List of update.* entity IDs to install.
+      required: true
+      example: '["update.hacs", "update.home_assistant_core_update"]'
+      selector:
+        object:
+
+restart_homeassistant:
+  name: Restart Home Assistant
+  description: Restarts Home Assistant after updates.

@@ -1,0 +1,670 @@
+/**
+ * HA Update Manager Panel
+ * A native Home Assistant sidebar panel for managing integration updates.
+ * Uses HA's WebSocket connection directly — no token or URL needed.
+ */
+
+const tpl = document.createElement("template");
+tpl.innerHTML = `
+<style>
+  :host {
+    display: block;
+    height: 100%;
+    background: var(--primary-background-color);
+    font-family: var(--paper-font-body1_-_font-family, sans-serif);
+    color: var(--primary-text-color);
+  }
+  .header {
+    background: var(--app-header-background-color, var(--primary-color));
+    color: var(--app-header-text-color, #fff);
+    padding: 16px 24px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    box-shadow: 0 2px 4px rgba(0,0,0,0.15);
+  }
+  .header h1 {
+    font-size: 20px;
+    font-weight: 400;
+    margin: 0;
+    flex: 1;
+  }
+  .header-badge {
+    background: rgba(255,255,255,0.25);
+    border-radius: 12px;
+    padding: 2px 10px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .content {
+    padding: 24px;
+    max-width: 860px;
+    margin: 0 auto;
+  }
+  .mode-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 20px;
+    flex-wrap: wrap;
+  }
+  .mode-label {
+    font-size: 13px;
+    color: var(--secondary-text-color);
+    font-weight: 500;
+  }
+  .mode-btn {
+    padding: 6px 16px;
+    border-radius: 20px;
+    border: 1px solid var(--divider-color);
+    background: transparent;
+    color: var(--secondary-text-color);
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+    transition: all 0.15s;
+  }
+  .mode-btn.active {
+    background: var(--primary-color);
+    color: #fff;
+    border-color: var(--primary-color);
+  }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 16px;
+    flex-wrap: wrap;
+  }
+  .toolbar-left { display: flex; gap: 6px; flex: 1; }
+  .text-btn {
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--divider-color);
+    background: transparent;
+    color: var(--secondary-text-color);
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .text-btn:hover { background: var(--secondary-background-color); }
+  .primary-btn {
+    padding: 8px 20px;
+    border-radius: 6px;
+    border: none;
+    background: var(--primary-color);
+    color: #fff;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .primary-btn:disabled { opacity: 0.4; cursor: default; }
+  .primary-btn:hover:not(:disabled) { opacity: 0.88; }
+  .stats-row {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    margin-bottom: 20px;
+  }
+  .stat-card {
+    background: var(--card-background-color, var(--secondary-background-color));
+    border-radius: 10px;
+    padding: 12px 14px;
+    text-align: center;
+    border: 1px solid var(--divider-color);
+  }
+  .stat-n { font-size: 24px; font-weight: 500; }
+  .stat-l { font-size: 12px; color: var(--secondary-text-color); margin-top: 2px; }
+  .progress-wrap {
+    height: 4px;
+    background: var(--divider-color);
+    border-radius: 2px;
+    margin-bottom: 16px;
+    overflow: hidden;
+    display: none;
+  }
+  .progress-fill {
+    height: 100%;
+    background: var(--primary-color);
+    border-radius: 2px;
+    transition: width 0.4s ease;
+    width: 0%;
+  }
+  .update-list {
+    border: 1px solid var(--divider-color);
+    border-radius: 10px;
+    overflow: hidden;
+    background: var(--card-background-color, #fff);
+  }
+  .update-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--divider-color);
+    transition: background 0.2s;
+  }
+  .update-item:last-child { border-bottom: none; }
+  .update-item.active-row { background: rgba(var(--rgb-primary-color, 33,150,243), 0.07); }
+  .update-item.dimmed { opacity: 0.4; }
+  .update-item input[type=checkbox] {
+    width: 16px; height: 16px;
+    cursor: pointer;
+    accent-color: var(--primary-color);
+    flex-shrink: 0;
+  }
+  .item-icon {
+    width: 36px; height: 36px;
+    border-radius: 8px;
+    background: var(--secondary-background-color);
+    display: flex; align-items: center; justify-content: center;
+    flex-shrink: 0;
+    overflow: hidden;
+  }
+  .item-icon img { width: 28px; height: 28px; border-radius: 4px; }
+  .item-icon ha-icon { --mdi-icon-size: 22px; color: var(--secondary-text-color); }
+  .item-info { flex: 1; min-width: 0; }
+  .item-name {
+    font-size: 14px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .item-ver { font-size: 12px; color: var(--secondary-text-color); margin-top: 2px; }
+  .badge {
+    font-size: 11px;
+    padding: 3px 10px;
+    border-radius: 20px;
+    font-weight: 500;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .b-hacs { background: #fff3e0; color: #e65100; }
+  .b-core { background: #e3f2fd; color: #0d47a1; }
+  .b-skip { background: var(--secondary-background-color); color: var(--secondary-text-color); border: 1px solid var(--divider-color); }
+  .b-done { background: #e8f5e9; color: #1b5e20; }
+  .b-err  { background: #ffebee; color: #b71c1c; }
+  .b-upd  { background: #e3f2fd; color: #0d47a1; }
+  .spinner {
+    display: inline-block;
+    width: 10px; height: 10px;
+    border: 1.5px solid currentColor;
+    border-top-color: transparent;
+    border-radius: 50%;
+    animation: spin 0.7s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .prompt-bar {
+    margin-top: 16px;
+    padding: 14px 18px;
+    border-radius: 10px;
+    background: var(--warning-color, #ff9800);
+    color: #fff;
+    display: none;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .prompt-bar.show { display: flex; }
+  .prompt-msg { flex: 1; font-size: 14px; font-weight: 500; }
+  .prompt-actions { display: flex; gap: 8px; }
+  .prompt-btn {
+    padding: 7px 18px;
+    border-radius: 6px;
+    border: 1px solid rgba(255,255,255,0.6);
+    background: rgba(255,255,255,0.2);
+    color: #fff;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 500;
+  }
+  .prompt-btn:hover { background: rgba(255,255,255,0.35); }
+  .prompt-btn.confirm { background: #fff; color: var(--primary-color); border-color: #fff; }
+  .log-wrap {
+    margin-top: 16px;
+    background: var(--secondary-background-color);
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-size: 11px;
+    font-family: monospace;
+    color: var(--secondary-text-color);
+    max-height: 160px;
+    overflow-y: auto;
+    display: none;
+    border: 1px solid var(--divider-color);
+  }
+  .ll { margin-bottom: 3px; line-height: 1.5; }
+  .ll.ok  { color: #2e7d32; }
+  .ll.err { color: #c62828; }
+  .ll.inf { color: var(--primary-color); }
+  .empty-state {
+    text-align: center;
+    padding: 60px 24px;
+    color: var(--secondary-text-color);
+  }
+  .empty-state ha-icon {
+    --mdi-icon-size: 48px;
+    display: block;
+    margin: 0 auto 16px;
+    color: var(--secondary-text-color);
+  }
+  .empty-state p { font-size: 15px; margin: 0; }
+  .loading { text-align: center; padding: 60px 24px; color: var(--secondary-text-color); }
+  .refresh-btn {
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: 1px solid var(--divider-color);
+    background: transparent;
+    color: var(--secondary-text-color);
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .refresh-btn:hover { background: var(--secondary-background-color); }
+</style>
+
+<div class="header">
+  <ha-icon icon="mdi:update"></ha-icon>
+  <h1>Update Manager</h1>
+  <span class="header-badge" id="hdr-badge" style="display:none"></span>
+  <button class="refresh-btn" id="refresh-btn" onclick="this.getRootNode().host.loadUpdates()">Refresh</button>
+</div>
+
+<div class="content">
+  <div class="mode-row" id="mode-row" style="display:none">
+    <span class="mode-label">Mode:</span>
+    <button class="mode-btn active" id="mode-auto" onclick="this.getRootNode().host.setMode('auto')">
+      Fully automated
+    </button>
+    <button class="mode-btn" id="mode-step" onclick="this.getRootNode().host.setMode('step')">
+      Step-through
+    </button>
+  </div>
+
+  <div class="stats-row" id="stats-row" style="display:none">
+    <div class="stat-card">
+      <div class="stat-n" id="s-sel">0</div>
+      <div class="stat-l">selected</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-n" id="s-done" style="color:#2e7d32">0</div>
+      <div class="stat-l">updated</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-n" id="s-skip" style="color:var(--secondary-text-color)">0</div>
+      <div class="stat-l">skipped</div>
+    </div>
+    <div class="stat-card">
+      <div class="stat-n" id="s-err" style="color:#c62828">0</div>
+      <div class="stat-l">errors</div>
+    </div>
+  </div>
+
+  <div class="progress-wrap" id="prog-wrap">
+    <div class="progress-fill" id="prog-fill"></div>
+  </div>
+
+  <div class="toolbar" id="toolbar" style="display:none">
+    <div class="toolbar-left">
+      <button class="text-btn" onclick="this.getRootNode().host.selAll()">Select all</button>
+      <button class="text-btn" onclick="this.getRootNode().host.selNone()">Select none</button>
+    </div>
+    <button class="primary-btn" id="run-btn" onclick="this.getRootNode().host.startRun()">
+      <span id="run-icon">&#9660;</span>
+      <span id="run-label">Install selected</span>
+    </button>
+  </div>
+
+  <div id="main-area">
+    <div class="loading">
+      <div class="spinner" style="width:24px;height:24px;border-width:2px;margin:0 auto 12px"></div>
+      Loading updates…
+    </div>
+  </div>
+
+  <div class="prompt-bar" id="prompt-bar">
+    <div class="prompt-msg" id="prompt-msg"></div>
+    <div class="prompt-actions" id="prompt-actions"></div>
+  </div>
+
+  <div class="log-wrap" id="log-wrap"></div>
+</div>
+`;
+
+class HaUpdateManagerPanel extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this.shadowRoot.appendChild(tpl.content.cloneNode(true));
+    this._updates = [];
+    this._mode = "auto";
+    this._running = false;
+    this._hass = null;
+    this._stepResolve = null;
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    if (!this._loaded) {
+      this._loaded = true;
+      this.loadUpdates();
+    }
+  }
+
+  setMode(m) {
+    this._mode = m;
+    this.shadowRoot.getElementById("mode-auto").classList.toggle("active", m === "auto");
+    this.shadowRoot.getElementById("mode-step").classList.toggle("active", m === "step");
+    this.shadowRoot.getElementById("run-label").textContent =
+      m === "auto" ? "Install selected" : "Start step-through";
+  }
+
+  async loadUpdates() {
+    if (!this._hass) return;
+    const area = this.shadowRoot.getElementById("main-area");
+    area.innerHTML = `<div class="loading"><div class="spinner" style="width:24px;height:24px;border-width:2px;margin:0 auto 12px"></div>Loading updates…</div>`;
+
+    const states = Object.values(this._hass.states);
+    const pending = states
+      .filter((s) => s.entity_id.startsWith("update.") && s.state === "on")
+      .map((s) => ({
+        entity_id: s.entity_id,
+        name: s.attributes.friendly_name || s.entity_id,
+        current:
+          s.attributes.installed_version ||
+          s.attributes.current_version ||
+          "?",
+        latest: s.attributes.latest_version || "?",
+        entity_picture: s.attributes.entity_picture || "",
+        is_hacs:
+          s.entity_id.includes("hacs") ||
+          (s.attributes.title || "").toLowerCase().includes("hacs"),
+        checked: true,
+        status: "pending",
+      }));
+
+    this._updates = pending;
+
+    const badge = this.shadowRoot.getElementById("hdr-badge");
+    if (pending.length) {
+      badge.textContent = pending.length + " available";
+      badge.style.display = "";
+    } else {
+      badge.style.display = "none";
+    }
+
+    this.shadowRoot.getElementById("mode-row").style.display = pending.length ? "flex" : "none";
+    this.shadowRoot.getElementById("stats-row").style.display = pending.length ? "grid" : "none";
+    this.shadowRoot.getElementById("toolbar").style.display = pending.length ? "flex" : "none";
+
+    this._render();
+    this._updateStats();
+  }
+
+  _render() {
+    const area = this.shadowRoot.getElementById("main-area");
+    const runBtn = this.shadowRoot.getElementById("run-btn");
+    const checked = this._updates.filter((u) => u.checked && u.status === "pending").length;
+    if (runBtn) runBtn.disabled = checked === 0 || this._running;
+
+    if (!this._updates.length) {
+      area.innerHTML = `
+        <div class="empty-state">
+          <ha-icon icon="mdi:check-circle-outline"></ha-icon>
+          <p>All integrations are up to date.</p>
+        </div>`;
+      return;
+    }
+
+    area.innerHTML = `<div class="update-list">${this._updates
+      .map((u, i) => this._itemHtml(u, i))
+      .join("")}</div>`;
+  }
+
+  _itemHtml(u, i) {
+    const dimmed =
+      (!u.checked && u.status === "pending") || u.status === "skipped"
+        ? " dimmed"
+        : "";
+    const active = u.status === "updating" ? " active-row" : "";
+    const icon = u.entity_picture
+      ? `<img src="${u.entity_picture}" alt="" />`
+      : `<ha-icon icon="mdi:package-variant"></ha-icon>`;
+    const disabled =
+      u.status !== "pending" || this._running ? "disabled" : "";
+    const chk = u.checked ? "checked" : "";
+    return `
+      <div class="update-item${dimmed}${active}" id="row-${i}">
+        <input type="checkbox" ${chk} ${disabled}
+          onchange="this.getRootNode().host.toggle(${i})"
+          aria-label="Update ${u.name}" />
+        <div class="item-icon">${icon}</div>
+        <div class="item-info">
+          <div class="item-name">${u.name}</div>
+          <div class="item-ver">${u.current} &rarr; <strong>${u.latest}</strong></div>
+        </div>
+        ${this._badge(u)}
+      </div>`;
+  }
+
+  _badge(u) {
+    if (u.status === "updating")
+      return `<span class="badge b-upd"><span class="spinner"></span> Updating</span>`;
+    if (u.status === "done")
+      return `<span class="badge b-done">&#10003; Done</span>`;
+    if (u.status === "error")
+      return `<span class="badge b-err">&#10007; Error</span>`;
+    if (!u.checked || u.status === "skipped")
+      return `<span class="badge b-skip">Skip</span>`;
+    return u.is_hacs
+      ? `<span class="badge b-hacs">HACS</span>`
+      : `<span class="badge b-core">Core</span>`;
+  }
+
+  toggle(i) {
+    this._updates[i].checked = !this._updates[i].checked;
+    this._render();
+    this._updateStats();
+  }
+
+  selAll() {
+    this._updates.forEach((u) => { if (u.status === "pending") u.checked = true; });
+    this._render();
+    this._updateStats();
+  }
+
+  selNone() {
+    this._updates.forEach((u) => { if (u.status === "pending") u.checked = false; });
+    this._render();
+    this._updateStats();
+  }
+
+  _updateStats() {
+    const sel = this._updates.filter((u) => u.checked && u.status === "pending").length;
+    const done = this._updates.filter((u) => u.status === "done").length;
+    const skip = this._updates.filter((u) => !u.checked || u.status === "skipped").length;
+    const err = this._updates.filter((u) => u.status === "error").length;
+    this.shadowRoot.getElementById("s-sel").textContent = sel;
+    this.shadowRoot.getElementById("s-done").textContent = done;
+    this.shadowRoot.getElementById("s-skip").textContent = skip;
+    this.shadowRoot.getElementById("s-err").textContent = err;
+  }
+
+  _setProgress(n, total) {
+    const wrap = this.shadowRoot.getElementById("prog-wrap");
+    const fill = this.shadowRoot.getElementById("prog-fill");
+    wrap.style.display = "block";
+    fill.style.width = Math.round((n / total) * 100) + "%";
+  }
+
+  async startRun() {
+    if (this._running) return;
+    this._running = true;
+
+    const toRun = this._updates.filter((u) => u.checked && u.status === "pending");
+    const toSkip = this._updates.filter((u) => !u.checked && u.status === "pending");
+    toSkip.forEach((u) => (u.status = "skipped"));
+
+    const runBtn = this.shadowRoot.getElementById("run-btn");
+    runBtn.disabled = true;
+    runBtn.innerHTML = `<span class="spinner" style="width:12px;height:12px;border-width:2px"></span> Running…`;
+
+    this._showLog();
+    if (toSkip.length)
+      this._log("Skipping: " + toSkip.map((u) => u.name).join(", "), "inf");
+
+    let doneCount = 0, errCount = 0;
+
+    for (let i = 0; i < toRun.length; i++) {
+      const u = toRun[i];
+
+      if (this._mode === "step" && i > 0) {
+        const proceed = await this._stepPrompt(
+          `✓ ${toRun[i - 1].name} updated. Proceed to ${u.name}?`,
+          "Next",
+          "Skip remaining"
+        );
+        if (!proceed) break;
+      }
+
+      u.status = "updating";
+      this._render();
+      this._updateStats();
+      this._log("Installing " + u.name + "…", "inf");
+      this._setProgress(i, toRun.length);
+
+      try {
+        await this._hass.callService("update", "install", {
+          entity_id: u.entity_id,
+        });
+        u.status = "done";
+        doneCount++;
+        this._log("✓ " + u.name, "ok");
+      } catch (e) {
+        u.status = "error";
+        errCount++;
+        this._log("✗ " + u.name + ": " + (e.message || e), "err");
+      }
+
+      this._render();
+      this._updateStats();
+      this._setProgress(i + 1, toRun.length);
+      await this._delay(800);
+    }
+
+    this._hidePrompt();
+    this._running = false;
+    runBtn.innerHTML = `&#9660; <span id="run-label">Install selected</span>`;
+    runBtn.disabled = false;
+
+    if (doneCount > 0) {
+      this._log("Checking if restart is required…", "inf");
+      await this._delay(2000);
+      const needsRestart = this._checkRestartRequired();
+
+      if (this._mode === "step") {
+        const msg = `${doneCount} update(s) installed.${needsRestart ? " A restart is required." : " No restart needed."}`;
+        const go = await this._stepPrompt(
+          msg,
+          needsRestart ? "Restart now" : "Done",
+          needsRestart ? "Skip restart" : null
+        );
+        if (needsRestart && go) {
+          await this._restart();
+        }
+      } else {
+        if (needsRestart) {
+          this._log("Restart required — restarting HA…", "inf");
+          await this._restart();
+          this._showPromptMsg("Home Assistant is restarting. It will be back in ~30 seconds.");
+        } else {
+          this._log("No restart required.", "ok");
+          this._showPromptMsg(`All done! ${doneCount} update(s) installed. No restart needed.`);
+        }
+      }
+    }
+
+    this._render();
+    this._updateStats();
+  }
+
+  _checkRestartRequired() {
+    const states = Object.values(this._hass.states);
+    return states.some(
+      (s) =>
+        s.attributes &&
+        (s.attributes.restart_required === true ||
+          s.attributes.restart_required === "true")
+    );
+  }
+
+  async _restart() {
+    try {
+      await this._hass.callService("homeassistant", "restart", {});
+      this._log("Restart command sent.", "ok");
+    } catch (e) {
+      this._log("Restart error: " + (e.message || e), "err");
+    }
+  }
+
+  _stepPrompt(msg, btnYes, btnNo) {
+    return new Promise((resolve) => {
+      this._stepResolve = resolve;
+      const bar = this.shadowRoot.getElementById("prompt-bar");
+      this.shadowRoot.getElementById("prompt-msg").textContent = msg;
+      const acts = this.shadowRoot.getElementById("prompt-actions");
+      acts.innerHTML = "";
+
+      const y = document.createElement("button");
+      y.className = "prompt-btn confirm";
+      y.textContent = btnYes;
+      y.onclick = () => { this._hidePrompt(); resolve(true); };
+      acts.appendChild(y);
+
+      if (btnNo) {
+        const n = document.createElement("button");
+        n.className = "prompt-btn";
+        n.textContent = btnNo;
+        n.onclick = () => { this._hidePrompt(); resolve(false); };
+        acts.appendChild(n);
+      }
+
+      bar.classList.add("show");
+    });
+  }
+
+  _showPromptMsg(msg) {
+    const bar = this.shadowRoot.getElementById("prompt-bar");
+    this.shadowRoot.getElementById("prompt-msg").textContent = msg;
+    this.shadowRoot.getElementById("prompt-actions").innerHTML = "";
+    bar.classList.add("show");
+  }
+
+  _hidePrompt() {
+    this.shadowRoot.getElementById("prompt-bar").classList.remove("show");
+  }
+
+  _showLog() {
+    this.shadowRoot.getElementById("log-wrap").style.display = "block";
+  }
+
+  _log(msg, cls) {
+    const wrap = this.shadowRoot.getElementById("log-wrap");
+    wrap.style.display = "block";
+    const d = document.createElement("div");
+    d.className = "ll" + (cls ? " " + cls : "");
+    d.textContent = "[" + new Date().toLocaleTimeString() + "] " + msg;
+    wrap.appendChild(d);
+    wrap.scrollTop = wrap.scrollHeight;
+  }
+
+  _delay(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+}
+
+customElements.define("ha-update-manager-panel", HaUpdateManagerPanel);

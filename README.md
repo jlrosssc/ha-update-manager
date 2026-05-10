@@ -30,7 +30,7 @@ A Home Assistant custom integration that adds a native sidebar panel for managin
 
 ## Installation
 
-### Option A — Manual (recommended)
+### Manual 
 
 1. Download or clone this repository.
 
@@ -60,25 +60,6 @@ ha_update_manager:
 
 ---
 
-### Option B — Remote install via SCP (e.g. from another server)
-
-```bash
-# Copy integration
-scp -r custom_components/ha_update_manager/ \
-    user@your-ha-host:/YOUR_HA_CONFIG/custom_components/
-
-# Copy frontend JS
-ssh user@your-ha-host "mkdir -p /YOUR_HA_CONFIG/www/ha_update_manager"
-scp custom_components/ha_update_manager/www/ha-update-manager-panel.js \
-    user@your-ha-host:/YOUR_HA_CONFIG/www/ha_update_manager/
-
-# Add to configuration.yaml and restart
-ssh user@your-ha-host "
-    grep -q 'ha_update_manager' /YOUR_HA_CONFIG/configuration.yaml || \
-    echo 'ha_update_manager:' | sudo tee -a /YOUR_HA_CONFIG/configuration.yaml
-    sudo systemctl restart homeassistant
-"
-```
 
 Replace `/YOUR_HA_CONFIG` with your actual config path (commonly `/config`, `/opt/homeassistant/config`, or `/PATH_TO_YOUR_CONFIG` depending on your install type).
 

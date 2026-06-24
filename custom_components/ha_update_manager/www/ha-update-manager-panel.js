@@ -385,6 +385,7 @@ class HaUpdateManagerPanel extends HTMLElement {
           (s.attributes.title || "").toLowerCase().includes("hacs") ||
           (s.attributes.release_url || "").toLowerCase().includes("hacs"),
         restart_required: this._stateNeedsRestart(s),
+        restart_not_required: this._stateSkipsRestart(s),
         checked: true,
         status: "pending",
       }));
@@ -462,7 +463,7 @@ class HaUpdateManagerPanel extends HTMLElement {
       return `<span class="badge b-err">&#10007; Error</span>`;
     if (!u.checked || u.status === "skipped")
       return `<span class="badge b-skip">Skip</span>`;
-    if (u.restart_required)
+    if (u.restart_required || !u.restart_not_required)
       return `<span class="badge b-hacs">Restart</span>`;
     return u.is_hacs
       ? `<span class="badge b-hacs">HACS</span>`
@@ -602,7 +603,8 @@ class HaUpdateManagerPanel extends HTMLElement {
 
     return installed.some((u) => {
       const state = this._hass.states[u.entity_id];
-      return this._stateNeedsRestart(state);
+      if (this._stateNeedsRestart(state)) return true;
+      return !(u.restart_not_required || this._stateSkipsRestart(state));
     });
   }
 
@@ -634,6 +636,15 @@ class HaUpdateManagerPanel extends HTMLElement {
     if (typeof value === "string") {
       const truthy = ["1", "true", "yes", "on", "required"];
       return truthy.includes(value.trim().toLowerCase());
+    }
+    return false;
+  }
+
+  _falsey(value) {
+    if (value === false || value === 0) return true;
+    if (typeof value === "string") {
+      const falsey = ["0", "false", "no", "off", "not_required", "none"];
+      return falsey.includes(value.trim().toLowerCase());
     }
     return false;
   }

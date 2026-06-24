@@ -382,7 +382,9 @@ class HaUpdateManagerPanel extends HTMLElement {
         entity_picture: s.attributes.entity_picture || "",
         is_hacs:
           s.entity_id.includes("hacs") ||
-          (s.attributes.title || "").toLowerCase().includes("hacs"),
+          (s.attributes.title || "").toLowerCase().includes("hacs") ||
+          (s.attributes.release_url || "").toLowerCase().includes("hacs"),
+        restart_required: this._stateNeedsRestart(s),
         checked: true,
         status: "pending",
       }));
@@ -460,6 +462,8 @@ class HaUpdateManagerPanel extends HTMLElement {
       return `<span class="badge b-err">&#10007; Error</span>`;
     if (!u.checked || u.status === "skipped")
       return `<span class="badge b-skip">Skip</span>`;
+    if (u.restart_required)
+      return `<span class="badge b-hacs">Restart</span>`;
     return u.is_hacs
       ? `<span class="badge b-hacs">HACS</span>`
       : `<span class="badge b-core">Core</span>`;
@@ -593,15 +597,46 @@ class HaUpdateManagerPanel extends HTMLElement {
   }
 
   _checkRestartRequired() {
-    const states = Object.values(this._hass.states);
-    return states.some(
-      (s) =>
-        s.attributes &&
-        (s.attributes.restart_required === true ||
-          s.attributes.restart_required === "true")
-    );
+    const installed = this._updates.filter((u) => u.status === "done");
+    if (installed.some((u) => u.restart_required || u.is_hacs)) return true;
+
+    return installed.some((u) => {
+      const state = this._hass.states[u.entity_id];
+      return this._stateNeedsRestart(state);
+    });
   }
 
+  _stateNeedsRestart(state) {
+    if (!state || !state.attributes) return false;
+    const attrs = state.attributes;
+    const keys = [
+      "restart_required",
+      "requires_restart",
+      "needs_restart",
+      "reboot_required",
+      "ha_restart_required",
+      "homeassistant_restart_required",
+    ];
+    if (keys.some((key) => this._truthy(attrs[key]))) return true;
+
+    const title = String(attrs.title || "").toLowerCase();
+    const releaseUrl = String(attrs.release_url || "").toLowerCase();
+    if (state.entity_id.includes("hacs") || title.includes("hacs") || releaseUrl.includes("hacs")) {
+      return true;
+    }
+
+    const category = String(attrs.update_category || attrs.category || "").toLowerCase();
+    return category.includes("custom") || category.includes("integration");
+  }
+
+  _truthy(value) {
+    if (value === true || value === 1) return true;
+    if (typeof value === "string") {
+      const truthy = ["1", "true", "yes", "on", "required"];
+      return truthy.includes(value.trim().toLowerCase());
+    }
+    return false;
+  }
   async _restart() {
     try {
       await this._hass.callService("homeassistant", "restart", {});

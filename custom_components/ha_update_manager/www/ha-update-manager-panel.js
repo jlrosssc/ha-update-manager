@@ -380,10 +380,8 @@ class HaUpdateManagerPanel extends HTMLElement {
           "?",
         latest: s.attributes.latest_version || "?",
         entity_picture: s.attributes.entity_picture || "",
-        is_hacs:
-          s.entity_id.includes("hacs") ||
-          (s.attributes.title || "").toLowerCase().includes("hacs") ||
-          (s.attributes.release_url || "").toLowerCase().includes("hacs"),
+        is_hacs: this._stateLooksHacs(s),
+        is_core_update: this._stateLooksCoreManaged(s),
         restart_required: this._stateNeedsRestart(s),
         restart_not_required: this._stateSkipsRestart(s),
         checked: true,
@@ -569,7 +567,7 @@ class HaUpdateManagerPanel extends HTMLElement {
     if (doneCount > 0) {
       this._log("Checking if restart is required…", "inf");
       await this._delay(2000);
-      const needsRestart = this._checkRestartRequired();
+      const needsRestart = await this._checkRestartRequired();
 
       if (this._mode === "step") {
         const msg = `${doneCount} update(s) installed.${needsRestart ? " A restart is required." : " No restart needed."}`;
@@ -597,15 +595,18 @@ class HaUpdateManagerPanel extends HTMLElement {
     this._updateStats();
   }
 
-  _checkRestartRequired() {
+  async _checkRestartRequired() {
     const installed = this._updates.filter((u) => u.status === "done");
-    if (installed.some((u) => u.restart_required || u.is_hacs)) return true;
+    if (installed.some((u) => u.restart_required || u.is_hacs || !u.is_core_update)) return true;
 
-    return installed.some((u) => {
+    if (installed.some((u) => {
       const state = this._hass.states[u.entity_id];
       if (this._stateNeedsRestart(state)) return true;
       return !(u.restart_not_required || this._stateSkipsRestart(state));
-    });
+    })) return true;
+
+    await this._delay(3000);
+    return await this._repairsNeedRestart();
   }
 
   _stateNeedsRestart(state) {
@@ -621,14 +622,79 @@ class HaUpdateManagerPanel extends HTMLElement {
     ];
     if (keys.some((key) => this._truthy(attrs[key]))) return true;
 
-    const title = String(attrs.title || "").toLowerCase();
-    const releaseUrl = String(attrs.release_url || "").toLowerCase();
-    if (state.entity_id.includes("hacs") || title.includes("hacs") || releaseUrl.includes("hacs")) {
+    if (this._stateLooksHacs(state)) {
       return true;
     }
 
     const category = String(attrs.update_category || attrs.category || "").toLowerCase();
-    return category.includes("custom") || category.includes("integration");
+    if (category.includes("custom") || category.includes("integration")) return true;
+
+    const releaseUrl = String(attrs.release_url || "").toLowerCase();
+    return releaseUrl.includes("github.com") && !this._stateLooksCoreManaged(state);
+  }
+
+  _stateSkipsRestart(state) {
+    if (!state || !state.attributes) return false;
+    const attrs = state.attributes;
+    const keys = [
+      "restart_not_required",
+      "restart_required",
+      "requires_restart",
+      "needs_restart",
+      "reboot_required",
+      "ha_restart_required",
+      "homeassistant_restart_required",
+    ];
+    return keys.some((key) => this._falsey(attrs[key]));
+  }
+
+  _stateLooksHacs(state) {
+    if (!state || !state.attributes) return false;
+    const attrs = state.attributes;
+    const text = [
+      state.entity_id,
+      attrs.friendly_name,
+      attrs.title,
+      attrs.release_url,
+      attrs.entity_picture,
+      attrs.repository,
+      attrs.installed_version,
+      attrs.latest_version,
+    ].map((value) => String(value || "").toLowerCase()).join(" ");
+    return text.includes("hacs") || text.includes("/hacsfiles/") || text.includes("github.com");
+  }
+
+  _stateLooksCoreManaged(state) {
+    if (!state || !state.attributes) return false;
+    const text = [
+      state.entity_id,
+      state.attributes.friendly_name,
+      state.attributes.title,
+      state.attributes.device_class,
+      state.attributes.update_category,
+      state.attributes.release_url,
+    ].map((value) => String(value || "").toLowerCase()).join(" ");
+    return text.includes("home_assistant_core") ||
+      text.includes("home assistant core") ||
+      text.includes("home_assistant_supervisor") ||
+      text.includes("home assistant supervisor") ||
+      text.includes("home_assistant_operating_system") ||
+      text.includes("home assistant operating system") ||
+      text.includes("addons") ||
+      text.includes("add-ons") ||
+      text.includes("supervisor");
+  }
+
+  async _repairsNeedRestart() {
+    if (!this._hass?.callWS) return false;
+    try {
+      const result = await this._hass.callWS({ type: "repairs/list_issues" });
+      const text = JSON.stringify(result || {}).toLowerCase();
+      return text.includes("restart") && text.includes("required");
+    } catch (e) {
+      this._log("Could not check repairs for restart requirement: " + (e.message || e), "inf");
+      return false;
+    }
   }
 
   _truthy(value) {

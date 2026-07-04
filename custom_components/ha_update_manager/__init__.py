@@ -26,7 +26,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 "url_path": PANEL_URL,
                 "embed_iframe": False,
                 "trust_external": False,
-                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20260624-121144",
+                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20260704-112500",
             }
         },
         require_admin=False,

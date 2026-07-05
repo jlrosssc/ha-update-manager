@@ -567,10 +567,11 @@ class HaUpdateManagerPanel extends HTMLElement {
     if (doneCount > 0) {
       this._log("Checking if restart is required…", "inf");
       await this._delay(2000);
-      const needsRestart = await this._checkRestartRequired();
+      const restartInfo = await this._checkRestartRequired();
+      const needsRestart = restartInfo.required;
 
       if (this._mode === "step") {
-        const msg = `${doneCount} update(s) installed.${needsRestart ? " A restart is required." : " No restart needed."}`;
+        const msg = `${doneCount} update(s) installed.${needsRestart ? ` ${restartInfo.message}` : " No restart needed."}`;
         const go = await this._stepPrompt(
           msg,
           needsRestart ? "Restart now" : "Done",
@@ -581,9 +582,18 @@ class HaUpdateManagerPanel extends HTMLElement {
         }
       } else {
         if (needsRestart) {
-          this._log("Restart required — restarting HA…", "inf");
-          await this._restart();
-          this._showPromptMsg("Home Assistant is restarting. It will be back in ~30 seconds.");
+          this._log(restartInfo.message, "inf");
+          const go = await this._stepPrompt(
+            `${doneCount} update(s) installed. ${restartInfo.message}`,
+            "Restart now",
+            "Not now"
+          );
+          if (go) {
+            await this._restart();
+            this._showPromptMsg("Home Assistant is restarting. It will be back in ~30 seconds.");
+          } else {
+            this._showPromptMsg("Updates installed. Restart was skipped; restart Home Assistant when convenient.");
+          }
         } else {
           this._log("No restart required.", "ok");
           this._showPromptMsg(`All done! ${doneCount} update(s) installed. No restart needed.`);
@@ -597,16 +607,22 @@ class HaUpdateManagerPanel extends HTMLElement {
 
   async _checkRestartRequired() {
     const installed = this._updates.filter((u) => u.status === "done");
-    if (installed.some((u) => u.restart_required || u.is_hacs || !u.is_core_update)) return true;
+    if (installed.some((u) => u.restart_required || u.is_hacs || !u.is_core_update)) {
+      return { required: true, source: "updates", message: "A Home Assistant restart is required for one or more installed updates." };
+    }
 
     if (installed.some((u) => {
       const state = this._hass.states[u.entity_id];
       if (this._stateNeedsRestart(state)) return true;
       return !(u.restart_not_required || this._stateSkipsRestart(state));
-    })) return true;
+    })) {
+      return { required: true, source: "updates", message: "A Home Assistant restart is required for one or more installed updates." };
+    }
 
     await this._delay(3000);
-    return await this._repairsNeedRestart();
+    const repairInfo = await this._repairsNeedRestart();
+    if (repairInfo.required) return repairInfo;
+    return { required: false, source: "none", message: "No restart needed." };
   }
 
   _stateNeedsRestart(state) {
@@ -686,15 +702,63 @@ class HaUpdateManagerPanel extends HTMLElement {
   }
 
   async _repairsNeedRestart() {
-    if (!this._hass?.callWS) return false;
+    if (!this._hass?.callWS) return { required: false, source: "repairs", message: "No restart repair found." };
     try {
       const result = await this._hass.callWS({ type: "repairs/list_issues" });
-      const text = JSON.stringify(result || {}).toLowerCase();
-      return text.includes("restart") && text.includes("required");
+      const issues = this._extractRepairIssues(result);
+      const restartIssues = issues.filter((issue) => this._repairIssueNeedsRestart(issue));
+      if (!restartIssues.length) {
+        return { required: false, source: "repairs", message: "No restart repair found." };
+      }
+      const names = restartIssues
+        .map((issue) => this._repairIssueLabel(issue))
+        .filter(Boolean)
+        .slice(0, 3);
+      const detail = names.length ? ` Active repair${restartIssues.length === 1 ? "" : "s"}: ${names.join(", ")}.` : "";
+      return {
+        required: true,
+        source: "repairs",
+        issues: restartIssues,
+        message: `Home Assistant reports an active restart/reboot repair.${detail}`,
+      };
     } catch (e) {
       this._log("Could not check repairs for restart requirement: " + (e.message || e), "inf");
-      return false;
+      return { required: false, source: "repairs", message: "Could not check repairs." };
     }
+  }
+
+  _extractRepairIssues(result) {
+    if (!result) return [];
+    if (Array.isArray(result)) return result;
+    if (Array.isArray(result.issues)) return result.issues;
+    if (result.issues && typeof result.issues === "object") return Object.values(result.issues);
+    return Object.values(result).filter((value) => value && typeof value === "object");
+  }
+
+  _repairIssueNeedsRestart(issue) {
+    if (!issue || typeof issue !== "object") return false;
+    const ignored = issue.ignored || issue.is_ignored || issue.dismissed || issue.dismissed_version;
+    if (ignored) return false;
+    const text = JSON.stringify(issue).toLowerCase();
+    const mentionsRestart = text.includes("restart") || text.includes("reboot");
+    const active = !text.includes('"active":false') && !text.includes('"status":"fixed"') && !text.includes('"status":"ignored"');
+    return mentionsRestart && active && (
+      text.includes("required") ||
+      text.includes("requires") ||
+      text.includes("needed") ||
+      text.includes("pending") ||
+      text.includes("repair")
+    );
+  }
+
+  _repairIssueLabel(issue) {
+    return String(
+      issue.translation_key ||
+      issue.issue_id ||
+      issue.domain ||
+      issue.breaks_in_ha_version ||
+      "restart required"
+    ).replaceAll("_", " ");
   }
 
   _truthy(value) {

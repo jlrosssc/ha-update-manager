@@ -1,15 +1,22 @@
 """HA Update Manager custom integration."""
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers.typing import ConfigType
+from homeassistant.util import dt as dt_util
 from homeassistant.components.frontend import async_register_built_in_panel
 
 from .const import DOMAIN, PANEL_TITLE, PANEL_ICON, PANEL_URL
 
 _LOGGER = logging.getLogger(__name__)
+
+QUEUE_ENTITY = "ha_update_manager.queue"
+POLL_SECONDS = 3
+STALL_SECONDS = 45 * 60  # no visible change for this long -> move on
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
@@ -26,7 +33,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 "url_path": PANEL_URL,
                 "embed_iframe": False,
                 "trust_external": False,
-                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20261230-firmware-menu",
+                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20261230-bgqueue",
             }
         },
         require_admin=False,
@@ -79,6 +86,219 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         )
 
     hass.services.async_register(DOMAIN, "restart_homeassistant", handle_restart)
+
+
+    # ------------------------------------------------------------------
+    # Server-side install queue. Runs inside Home Assistant, so it keeps
+    # going with the browser/app closed. It is intentionally NOT persisted:
+    # restarting Home Assistant stops the run.
+    # State is published as ha_update_manager.queue (idle/running/paused/finished).
+    # ------------------------------------------------------------------
+    q = {"state": "idle", "items": [], "log": [], "skip": False,
+         "cancel": False, "paused": False, "task": None}
+    bg_tasks: set = set()
+
+    def publish() -> None:
+        hass.states.async_set(
+            QUEUE_ENTITY,
+            q["state"],
+            {
+                "friendly_name": "Update Manager queue",
+                "icon": "mdi:update",
+                "items": [dict(i) for i in q["items"]],
+                "log": list(q["log"][-80:]),
+                "pause_requested": bool(q["paused"]),
+            },
+        )
+
+    def qlog(msg: str, cls: str = "") -> None:
+        q["log"].append({"t": dt_util.now().strftime("%H:%M:%S"), "m": msg, "c": cls})
+        _LOGGER.info("update queue: %s", msg)
+
+    def spawn(coro, name):
+        task = hass.async_create_background_task(coro, name)
+        bg_tasks.add(task)
+        task.add_done_callback(bg_tasks.discard)
+        return task
+
+    async def install_one(item: dict) -> str:
+        """Start one install and follow the entity until done/stalled/skipped."""
+        eid = item["entity_id"]
+        st = hass.states.get(eid)
+        start_ver = st.attributes.get("installed_version") if st else None
+        result = {"done": False, "exc": None}
+
+        async def call() -> None:
+            try:
+                await hass.services.async_call(
+                    "update", "install", {"entity_id": eid}, blocking=True
+                )
+                result["done"] = True
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                result["exc"] = exc
+
+        spawn(call(), f"ha_update_manager install {eid}")
+        started = False
+        last_sig = None
+        last_change = time.monotonic()
+        while True:
+            await asyncio.sleep(POLL_SECONDS)
+            st = hass.states.get(eid)
+            if st is not None:
+                a = st.attributes
+                prog = a.get("in_progress")
+                if prog:
+                    started = True
+                pct = a.get("update_percentage")
+                if not isinstance(pct, (int, float)) or isinstance(pct, bool):
+                    pct = prog if isinstance(prog, (int, float)) and not isinstance(prog, bool) else None
+                note = (
+                    f"Transferring firmware… {round(pct)}%" if (prog and pct is not None)
+                    else "Updating…" if prog
+                    else "Waiting for device to accept the update…"
+                )
+                if (item.get("pct"), item.get("note")) != (pct, note):
+                    item["pct"], item["note"] = pct, note
+                    publish()
+                sig = (st.state, str(prog), str(a.get("update_percentage")), a.get("installed_version"))
+                if sig != last_sig:
+                    last_sig, last_change = sig, time.monotonic()
+                version_changed = (
+                    a.get("installed_version") != start_ver
+                    and a.get("installed_version") == a.get("latest_version")
+                )
+                if result["exc"] and not started and not prog:
+                    raise result["exc"]
+                if st.state == "off" and (started or version_changed or result["done"]):
+                    return "done"
+                if result["done"] and not prog:
+                    return "done"
+            elif result["exc"]:
+                raise result["exc"]
+            if q["skip"] or q["cancel"]:
+                return "skipped"
+            if time.monotonic() - last_change > STALL_SECONDS:
+                return "timeout"
+
+    async def run_queue() -> None:
+        try:
+            for item in q["items"]:
+                # pause gate (between devices only)
+                while q["paused"] and not q["cancel"]:
+                    if q["state"] != "paused":
+                        q["state"] = "paused"
+                        qlog("Paused — the device in progress keeps going; nothing new will start.", "inf")
+                        publish()
+                    await asyncio.sleep(1)
+                if q["state"] == "paused":
+                    q["state"] = "running"
+                    qlog("Resumed.", "inf")
+                    publish()
+                if q["cancel"]:
+                    break
+                q["skip"] = False
+                item["status"] = "updating"
+                item["pct"], item["note"] = None, "Waiting for device to accept the update…"
+                qlog(f"Installing {item['name']}…", "inf")
+                publish()
+                try:
+                    res = await install_one(item)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    item["status"] = "error"
+                    qlog(f"✗ {item['name']}: {exc}", "err")
+                else:
+                    if res == "done":
+                        item["status"] = "done"
+                        item["pct"] = None
+                        qlog(f"✓ {item['name']}", "ok")
+                    elif res == "timeout":
+                        item["status"] = "timeout"
+                        qlog(f"⏳ {item['name']}: no progress for {STALL_SECONDS // 60} min — moving on. It may still finish in the background.", "inf")
+                    else:
+                        item["status"] = "skipped"
+                        qlog(f"⏭ {item['name']}: skipped. It may still finish in the background.", "inf")
+                publish()
+                await asyncio.sleep(1)
+            if q["cancel"]:
+                for item in q["items"]:
+                    if item["status"] == "pending":
+                        item["status"] = "skipped"
+                qlog("Stopped. Remaining updates were not started.", "inf")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.exception("update queue crashed")
+            qlog(f"Queue error: {exc}", "err")
+        finally:
+            q["state"] = "finished"
+            q["paused"] = False
+            qlog("Queue finished.", "ok")
+            publish()
+
+    async def handle_start_queue(call: ServiceCall) -> None:
+        if q["state"] in ("running", "paused"):
+            qlog("A queue is already running; ignoring new request.", "err")
+            publish()
+            return
+        items = []
+        for eid in call.data.get("entity_ids", []):
+            st = hass.states.get(eid)
+            if st is None or not eid.startswith("update."):
+                continue
+            a = st.attributes
+            items.append({
+                "entity_id": eid,
+                "name": a.get("friendly_name", eid),
+                "current": a.get("installed_version") or a.get("current_version") or "?",
+                "latest": a.get("latest_version") or "?",
+                "picture": a.get("entity_picture") or "",
+                "is_firmware": str(a.get("device_class") or "").lower() == "firmware",
+                "status": "pending",
+                "pct": None,
+                "note": "",
+            })
+        # quick software updates first, slow device firmware last
+        items.sort(key=lambda i: 1 if i["is_firmware"] else 0)
+        q.update(state="running", items=items, log=[], skip=False, cancel=False, paused=False)
+        qlog(f"Queue started: {len(items)} update(s). Runs in Home Assistant — you can close the app.", "inf")
+        publish()
+        q["task"] = spawn(run_queue(), "ha_update_manager queue")
+
+    async def handle_skip_current(call: ServiceCall) -> None:
+        q["skip"] = True
+
+    async def handle_pause_queue(call: ServiceCall) -> None:
+        if q["state"] == "running":
+            q["paused"] = True
+            publish()
+
+    async def handle_resume_queue(call: ServiceCall) -> None:
+        q["paused"] = False
+        publish()
+
+    async def handle_cancel_queue(call: ServiceCall) -> None:
+        if q["state"] in ("running", "paused"):
+            q["cancel"] = True
+            q["paused"] = False
+
+    async def handle_ack_queue(call: ServiceCall) -> None:
+        if q["state"] == "finished":
+            q.update(state="idle", items=[], log=[])
+            publish()
+
+    for name, fn in (
+        ("start_queue", handle_start_queue),
+        ("skip_current", handle_skip_current),
+        ("pause_queue", handle_pause_queue),
+        ("resume_queue", handle_resume_queue),
+        ("cancel_queue", handle_cancel_queue),
+        ("ack_queue", handle_ack_queue),
+    ):
+        hass.services.async_register(DOMAIN, name, fn)
 
     _LOGGER.info("HA Update Manager loaded successfully")
     return True

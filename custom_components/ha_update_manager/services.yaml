@@ -17,3 +17,33 @@ install_updates:
 restart_homeassistant:
   name: Restart Home Assistant
   description: Restarts Home Assistant after updates.
+
+start_queue:
+  name: Start background queue
+  description: Install update entities one at a time inside Home Assistant (keeps running with the app closed; lost on restart).
+  fields:
+    entity_ids:
+      name: Entity IDs
+      required: true
+      selector:
+        object:
+
+pause_queue:
+  name: Pause queue
+  description: Do not start the next update; the one in progress continues.
+
+resume_queue:
+  name: Resume queue
+  description: Resume a paused queue.
+
+cancel_queue:
+  name: Stop queue
+  description: Stop starting new updates (the one in progress continues on the device).
+
+skip_current:
+  name: Skip current
+  description: Stop waiting for the current update and move on.
+
+ack_queue:
+  name: Acknowledge finished queue
+  description: Clear a finished queue's results.

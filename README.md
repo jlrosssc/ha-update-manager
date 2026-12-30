@@ -127,3 +127,7 @@ Pull requests welcome. Please test against the latest stable HA release before s
 ## License
 
 MIT
+
+## Background queue (2026-12-30)
+
+*Fully automated* mode hands the selected updates to Home Assistant itself (`ha_update_manager.start_queue`), so installs keep running with the app/screen closed — useful for slow device firmware (Zigbee OTA). Progress is published as the `ha_update_manager.queue` entity; the panel just mirrors it when opened. Controls: **Pause** (finish the current device, don't start the next), **Resume**, **Stop**, per-row **Skip**. The queue is deliberately not persisted — restarting Home Assistant stops it. Device firmware is run last and never triggers a restart prompt. A device with no visible progress for 45 minutes is marked "Still running" and the queue moves on.

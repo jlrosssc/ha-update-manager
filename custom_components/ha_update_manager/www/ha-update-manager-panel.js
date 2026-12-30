@@ -359,6 +359,8 @@ tpl.innerHTML = `
       <button class="text-btn" onclick="this.getRootNode().host.selAll()">Select all</button>
       <button class="text-btn" onclick="this.getRootNode().host.selNone()">Select none</button>
     </div>
+    <button class="text-btn" id="pause-btn" style="display:none" onclick="this.getRootNode().host.togglePause()">Pause</button>
+    <button class="text-btn" id="stop-btn" style="display:none;color:#c62828" onclick="this.getRootNode().host.stopQueue()">Stop</button>
     <button class="primary-btn" id="run-btn" onclick="this.getRootNode().host.startRun()">
       <span id="run-icon">&#9660;</span>
       <span id="run-label">Install selected</span>
@@ -419,6 +421,7 @@ class HaUpdateManagerPanel extends HTMLElement {
       this._loaded = true;
       this.loadUpdates();
     }
+    this._syncQueue();
   }
 
   setMode(m) {
@@ -431,6 +434,7 @@ class HaUpdateManagerPanel extends HTMLElement {
 
   async loadUpdates() {
     if (!this._hass) return;
+    if (this._following) return;
     const area = this.shadowRoot.getElementById("main-area");
     area.innerHTML = `<div class="loading"><div class="spinner" style="width:24px;height:24px;border-width:2px;margin:0 auto 12px"></div>Loading updates…</div>`;
 
@@ -438,7 +442,14 @@ class HaUpdateManagerPanel extends HTMLElement {
     const pending = states
       .filter((s) => s.entity_id.startsWith("update.") &&
         (s.state === "on" || s.attributes.in_progress))
-      .map((s) => ({
+      .map((s) => this._mk(s))
+      // Fast software updates first, slow device-firmware (Zigbee OTA etc.) last.
+      .sort((a, b) => (a.is_firmware ? 1 : 0) - (b.is_firmware ? 1 : 0));
+    this._applyList(pending);
+  }
+
+  _mk(s) {
+    return ({
         entity_id: s.entity_id,
         name: s.attributes.friendly_name || s.entity_id,
         current:
@@ -455,10 +466,10 @@ class HaUpdateManagerPanel extends HTMLElement {
         busy: !!s.attributes.in_progress,
         checked: !s.attributes.in_progress,
         status: "pending",
-      }))
-      // Fast software updates first, slow device-firmware (Zigbee OTA etc.) last.
-      .sort((a, b) => (a.is_firmware ? 1 : 0) - (b.is_firmware ? 1 : 0));
+    });
+  }
 
+  _applyList(pending) {
     this._updates = pending;
 
     const badge = this.shadowRoot.getElementById("hdr-badge");
@@ -587,8 +598,144 @@ class HaUpdateManagerPanel extends HTMLElement {
     fill.style.width = Math.round((n / total) * 100) + "%";
   }
 
+  _hasQueueSvc() {
+    return !!(this._hass && this._hass.services && this._hass.services.ha_update_manager &&
+      this._hass.services.ha_update_manager.start_queue);
+  }
+
+  async _startServerQueue() {
+    const toRun = this._updates.filter((u) => u.checked && u.status === "pending" && !u.busy);
+    if (!toRun.length) return;
+    try {
+      await this._hass.callService("ha_update_manager", "start_queue", {
+        entity_ids: toRun.map((u) => u.entity_id),
+      });
+    } catch (e) {
+      this._log("✗ Could not start background queue: " + (e.message || e), "err");
+    }
+  }
+
+  async _svc(name) {
+    try { await this._hass.callService("ha_update_manager", name, {}); }
+    catch (e) { this._log("✗ " + name + ": " + (e.message || e), "err"); }
+  }
+
+  togglePause() {
+    const st = this._hass.states["ha_update_manager.queue"];
+    if (!st) return;
+    const paused = st.state === "paused" || st.attributes.pause_requested;
+    this._svc(paused ? "resume_queue" : "pause_queue");
+  }
+
+  stopQueue() { this._svc("cancel_queue"); }
+
+  _setFollowUi(on) {
+    const $ = (id) => this.shadowRoot.getElementById(id);
+    $("mode-row").style.display = on ? "none" : (this._updates.length ? "flex" : "none");
+    $("stop-btn").style.display = on ? "" : "none";
+    $("pause-btn").style.display = on ? "" : "none";
+  }
+
+  /** Mirror the server-side queue (ha_update_manager.queue) into the panel. */
+  _syncQueue() {
+    const st = this._hass && this._hass.states["ha_update_manager.queue"];
+    if (st === this._lastQ) return;
+    this._lastQ = st;
+    const state = st ? st.state : "idle";
+    if (!st || state === "idle") {
+      if (this._following) {
+        this._following = false;
+        this._running = false;
+        this._setFollowUi(false);
+        const rb = this.shadowRoot.getElementById("run-btn");
+        rb.innerHTML = `&#9660; <span id="run-label">Install selected</span>`;
+        this.loadUpdates();
+      }
+      return;
+    }
+    const a = st.attributes;
+    this._following = true;
+    this._running = state === "running" || state === "paused";
+    const list = (a.items || []).map((it) => {
+      const s = this._hass.states[it.entity_id];
+      const base = s ? this._mk(s) : { entity_id: it.entity_id, is_hacs: false, is_core_update: false, restart_required: false, restart_not_required: false };
+      return Object.assign(base, {
+        name: it.name, current: it.current, latest: it.latest,
+        entity_picture: it.picture || base.entity_picture || "",
+        is_firmware: it.is_firmware, status: it.status,
+        pct: it.pct, note: it.note, checked: true, busy: false,
+      });
+    });
+    this._applyList(list);
+    this._setFollowUi(true);
+
+    const done = list.filter((u) => u.status === "done").length;
+    const fin = list.filter((u) => u.status !== "pending" && u.status !== "updating").length;
+    this._setProgress(fin, Math.max(1, list.length));
+    const wrap = this.shadowRoot.getElementById("log-wrap");
+    wrap.style.display = "block";
+    wrap.innerHTML = "";
+    (a.log || []).forEach((l) => {
+      const d = document.createElement("div");
+      d.className = "ll" + (l.c ? " " + l.c : "");
+      d.textContent = "[" + l.t + "] " + l.m;
+      wrap.appendChild(d);
+    });
+    wrap.scrollTop = wrap.scrollHeight;
+
+    const rb = this.shadowRoot.getElementById("run-btn");
+    const pb = this.shadowRoot.getElementById("pause-btn");
+    const sb = this.shadowRoot.getElementById("stop-btn");
+    if (state === "running" || state === "paused") {
+      const paused = state === "paused";
+      rb.disabled = true;
+      rb.innerHTML = paused
+        ? "Paused"
+        : `<span class="spinner" style="width:12px;height:12px;border-width:2px"></span> Running in Home Assistant…`;
+      pb.textContent = paused || a.pause_requested ? "Resume" : "Pause";
+      if (a.pause_requested && !paused) pb.textContent = "Resume (pausing after current)";
+      sb.disabled = false;
+      this._showPromptMsg(paused
+        ? "Paused. The device in progress keeps going; nothing new starts until you press Resume. Closing the app is fine."
+        : "Running in Home Assistant — you can close this app. Restarting Home Assistant stops the queue.");
+    } else if (state === "finished" && !this._posting) {
+      this._hidePrompt();
+      rb.disabled = true;
+      rb.innerHTML = "Finished";
+      pb.style.display = "none";
+      sb.style.display = "none";
+      this._posting = true;
+      this._postQueue(done)
+        .catch(() => {})
+        .finally(async () => {
+          try { await this._hass.callService("ha_update_manager", "ack_queue", {}); } catch (e) { /* HA may be restarting */ }
+          this._posting = false;
+        });
+    }
+  }
+
+  async _postQueue(doneCount) {
+    if (!doneCount) {
+      this._showPromptMsg("Queue finished. Nothing was installed.");
+      return;
+    }
+    const info = await this._checkRestartRequired();
+    if (info.required) {
+      const go = await this._stepPrompt(`${doneCount} update(s) installed. ${info.message}`, "Restart now", "Not now");
+      if (go) {
+        await this._restart();
+        this._showPromptMsg("Home Assistant is restarting. It will be back in ~30 seconds.");
+      } else {
+        this._showPromptMsg("Updates installed. Restart was skipped; restart Home Assistant when convenient.");
+      }
+    } else {
+      this._showPromptMsg(`All done! ${doneCount} update(s) installed. No restart needed.`);
+    }
+  }
+
   async startRun() {
     if (this._running) return;
+    if (this._mode === "auto" && this._hasQueueSvc()) return this._startServerQueue();
     this._running = true;
 
     const toRun = this._updates.filter((u) => u.checked && u.status === "pending");
@@ -699,6 +846,7 @@ class HaUpdateManagerPanel extends HTMLElement {
 
   skipCurrent(i) {
     const u = this._updates[i];
+    if (this._following) { this._svc("skip_current"); return; }
     if (u) u._skip = true;
   }
 

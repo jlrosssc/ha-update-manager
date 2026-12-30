@@ -26,7 +26,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 "url_path": PANEL_URL,
                 "embed_iframe": False,
                 "trust_external": False,
-                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20260705-automation-restart-prompt",
+                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20261230-firmware-menu",
             }
         },
         require_admin=False,

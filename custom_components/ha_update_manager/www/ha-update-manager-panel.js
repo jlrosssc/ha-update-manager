@@ -18,10 +18,37 @@ tpl.innerHTML = `
     background: var(--app-header-background-color, var(--primary-color));
     color: var(--app-header-text-color, #fff);
     padding: 16px 24px;
+    padding-top: max(16px, env(safe-area-inset-top));
     display: flex;
     align-items: center;
     gap: 12px;
     box-shadow: 0 2px 4px rgba(0,0,0,0.15);
+    position: sticky;
+    top: 0;
+    z-index: 5;
+  }
+  .menu-btn {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    width: 40px; height: 40px;
+    margin: -8px 0 -8px -12px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    flex-shrink: 0;
+    --mdc-icon-size: 24px;
+  }
+  .menu-btn:active { background: rgba(255,255,255,0.2); }
+  .menu-btn.show { display: inline-flex; }
+  @media (max-width: 600px) {
+    .header { padding-left: 16px; padding-right: 16px; }
+    .content { padding: 14px; }
+    .stats-row { grid-template-columns: repeat(2, 1fr); }
+    .update-item { padding: 10px 12px; gap: 10px; }
   }
   .header h1 {
     font-size: 20px;
@@ -190,6 +217,21 @@ tpl.innerHTML = `
   .b-done { background: #e8f5e9; color: #1b5e20; }
   .b-err  { background: #ffebee; color: #b71c1c; }
   .b-upd  { background: #e3f2fd; color: #0d47a1; }
+  .b-fw   { background: #ede7f6; color: #4527a0; }
+  .b-wait { background: #fff8e1; color: #8d6e00; }
+  .skip-now {
+    margin-left: 6px;
+    padding: 2px 8px;
+    border-radius: 10px;
+    border: 1px solid var(--divider-color);
+    background: transparent;
+    color: var(--secondary-text-color);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .item-sub { font-size: 11px; color: var(--secondary-text-color); margin-top: 2px; }
+  .row-bar { height: 3px; background: var(--divider-color); border-radius: 2px; margin-top: 5px; overflow: hidden; }
+  .row-bar > div { height: 100%; background: var(--primary-color); transition: width .5s; }
   .spinner {
     display: inline-block;
     width: 10px; height: 10px;
@@ -268,6 +310,10 @@ tpl.innerHTML = `
 </style>
 
 <div class="header">
+  <button class="menu-btn" id="menu-btn" aria-label="Open sidebar menu"
+    onclick="this.getRootNode().host._toggleMenu()">
+    <ha-icon icon="mdi:menu"></ha-icon>
+  </button>
   <ha-icon icon="mdi:update"></ha-icon>
   <h1>Update Manager</h1>
   <span class="header-badge" id="hdr-badge" style="display:none"></span>
@@ -347,8 +393,28 @@ class HaUpdateManagerPanel extends HTMLElement {
     this._stepResolve = null;
   }
 
+  set narrow(v) {
+    this._narrow = !!v;
+    this._updateMenuBtn();
+  }
+
+  set panel(_v) {}
+  set route(_v) {}
+
+  _updateMenuBtn() {
+    const b = this.shadowRoot && this.shadowRoot.getElementById("menu-btn");
+    if (!b) return;
+    const hidden = this._hass && this._hass.dockedSidebar === "always_hidden";
+    b.classList.toggle("show", !!(this._narrow || hidden));
+  }
+
+  _toggleMenu() {
+    this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true }));
+  }
+
   set hass(hass) {
     this._hass = hass;
+    this._updateMenuBtn();
     if (!this._loaded) {
       this._loaded = true;
       this.loadUpdates();
@@ -370,7 +436,8 @@ class HaUpdateManagerPanel extends HTMLElement {
 
     const states = Object.values(this._hass.states);
     const pending = states
-      .filter((s) => s.entity_id.startsWith("update.") && s.state === "on")
+      .filter((s) => s.entity_id.startsWith("update.") &&
+        (s.state === "on" || s.attributes.in_progress))
       .map((s) => ({
         entity_id: s.entity_id,
         name: s.attributes.friendly_name || s.entity_id,
@@ -384,9 +451,13 @@ class HaUpdateManagerPanel extends HTMLElement {
         is_core_update: this._stateLooksCoreManaged(s),
         restart_required: this._stateNeedsRestart(s),
         restart_not_required: this._stateSkipsRestart(s),
-        checked: true,
+        is_firmware: this._isFirmware(s),
+        busy: !!s.attributes.in_progress,
+        checked: !s.attributes.in_progress,
         status: "pending",
-      }));
+      }))
+      // Fast software updates first, slow device-firmware (Zigbee OTA etc.) last.
+      .sort((a, b) => (a.is_firmware ? 1 : 0) - (b.is_firmware ? 1 : 0));
 
     this._updates = pending;
 
@@ -436,7 +507,7 @@ class HaUpdateManagerPanel extends HTMLElement {
       ? `<img src="${u.entity_picture}" alt="" />`
       : `<ha-icon icon="mdi:package-variant"></ha-icon>`;
     const disabled =
-      u.status !== "pending" || this._running ? "disabled" : "";
+      u.status !== "pending" || this._running || u.busy ? "disabled" : "";
     const chk = u.checked ? "checked" : "";
     return `
       <div class="update-item${dimmed}${active}" id="row-${i}">
@@ -447,20 +518,32 @@ class HaUpdateManagerPanel extends HTMLElement {
         <div class="item-info">
           <div class="item-name">${u.name}</div>
           <div class="item-ver">${u.current} &rarr; <strong>${u.latest}</strong></div>
+          ${u.status === "updating" && u.is_firmware ? `<div class="item-sub">${u.note || "Waiting for device…"}</div><div class="row-bar"><div style="width:${u.pct || 0}%"></div></div>` : ""}
         </div>
         ${this._badge(u)}
       </div>`;
   }
 
   _badge(u) {
-    if (u.status === "updating")
-      return `<span class="badge b-upd"><span class="spinner"></span> Updating</span>`;
+    if (u.status === "updating") {
+      const pct = u.pct != null ? ` ${Math.round(u.pct)}%` : "";
+      const skip = u.is_firmware
+        ? `<button class="skip-now" onclick="this.getRootNode().host.skipCurrent(${this._updates.indexOf(u)})">Skip</button>`
+        : "";
+      return `<span class="badge b-upd"><span class="spinner"></span> Updating${pct}</span>${skip}`;
+    }
+    if (u.status === "timeout")
+      return `<span class="badge b-wait">&#9203; Still running</span>`;
+    if (u.busy && u.status === "pending")
+      return `<span class="badge b-upd"><span class="spinner"></span> In progress${u.pct != null ? " " + Math.round(u.pct) + "%" : ""}</span>`;
     if (u.status === "done")
       return `<span class="badge b-done">&#10003; Done</span>`;
     if (u.status === "error")
       return `<span class="badge b-err">&#10007; Error</span>`;
     if (!u.checked || u.status === "skipped")
       return `<span class="badge b-skip">Skip</span>`;
+    if (u.is_firmware)
+      return `<span class="badge b-fw">Firmware</span>`;
     if (u.restart_required || !u.restart_not_required)
       return `<span class="badge b-hacs">Restart</span>`;
     return u.is_hacs
@@ -541,12 +624,18 @@ class HaUpdateManagerPanel extends HTMLElement {
       this._setProgress(i, toRun.length);
 
       try {
-        await this._hass.callService("update", "install", {
-          entity_id: u.entity_id,
-        });
-        u.status = "done";
-        doneCount++;
-        this._log("✓ " + u.name, "ok");
+        const res = await this._installAndWatch(u);
+        if (res === "timeout") {
+          u.status = "timeout";
+          this._log("⏳ " + u.name + ": no progress for " + this._stallMin + " min — moving on. The device may still finish in the background; press Refresh later.", "inf");
+        } else if (res === "skipped") {
+          u.status = "timeout";
+          this._log("⏭ " + u.name + ": skipped. The device may still finish in the background.", "inf");
+        } else {
+          u.status = "done";
+          doneCount++;
+          this._log("✓ " + u.name, "ok");
+        }
       } catch (e) {
         u.status = "error";
         errCount++;
@@ -605,8 +694,81 @@ class HaUpdateManagerPanel extends HTMLElement {
     this._updateStats();
   }
 
+  // Minutes without any visible change before a firmware install is abandoned.
+  get _stallMin() { return 45; }
+
+  skipCurrent(i) {
+    const u = this._updates[i];
+    if (u) u._skip = true;
+  }
+
+  /**
+   * Start an install WITHOUT holding the websocket call open for the whole
+   * transfer (Zigbee/ZHA OTA can take an hour and the call hangs when the
+   * socket drops or the phone sleeps). We fire the service, then follow the
+   * entity's own state/progress attributes.
+   * Resolves "done" | "timeout" | "skipped"; throws on a real service error.
+   */
+  _installAndWatch(u) {
+    return new Promise((resolve, reject) => {
+      let finished = false;
+      let started = false;
+      let callDone = false;
+      let lastSig = "";
+      let lastChange = Date.now();
+      const startVer = (this._hass.states[u.entity_id] || { attributes: {} }).attributes.installed_version;
+      const finish = (fn, v) => {
+        if (finished) return;
+        finished = true;
+        clearInterval(timer);
+        fn(v);
+      };
+
+      this._hass
+        .callService("update", "install", { entity_id: u.entity_id })
+        .then(() => { callDone = true; })
+        .catch((e) => {
+          // A dropped socket / timeout is not an install failure; only trust
+          // the error if the entity never started.
+          const msg = String((e && e.message) || e || "");
+          const st = this._hass.states[u.entity_id];
+          if (started || (st && st.attributes.in_progress)) {
+            this._log("(" + u.name + ": service call ended early — " + msg + " — watching device state)", "inf");
+          } else {
+            finish(reject, e);
+          }
+        });
+
+      const timer = setInterval(() => {
+        const st = this._hass.states[u.entity_id];
+        if (!st) return;
+        const a = st.attributes;
+        if (a.in_progress) started = true;
+        const pct = typeof a.update_percentage === "number" ? a.update_percentage : (a.in_progress && a.in_progress !== true ? Number(a.in_progress) : null);
+        if (pct != null && !isNaN(pct)) u.pct = pct;
+        u.note = a.in_progress
+          ? (pct != null ? "Transferring firmware… " + Math.round(pct) + "%" : "Updating…")
+          : "Waiting for device to accept the update…";
+
+        const sig = [st.state, a.in_progress, a.update_percentage, a.installed_version].join("|");
+        if (sig !== lastSig) { lastSig = sig; lastChange = Date.now(); }
+
+        const versionChanged = a.installed_version !== startVer && a.installed_version === a.latest_version;
+        if (st.state === "off" && (started || versionChanged || callDone)) return finish(resolve, "done");
+        if (callDone && !a.in_progress) return finish(resolve, "done");
+        if (u._skip) return finish(resolve, "skipped");
+        if (Date.now() - lastChange > this._stallMin * 60000) return finish(resolve, "timeout");
+        this._render();
+      }, 3000);
+    });
+  }
+
   async _checkRestartRequired() {
-    const installed = this._updates.filter((u) => u.status === "done");
+    // Device firmware (Zigbee OTA, routers, cameras…) never needs an HA restart.
+    const installed = this._updates.filter((u) => u.status === "done" && !u.is_firmware);
+    if (!installed.length) {
+      return { required: false, source: "none", message: "No restart needed." };
+    }
     if (installed.some((u) => u.restart_required || u.is_hacs || !u.is_core_update)) {
       return { required: true, source: "updates", message: "A Home Assistant restart is required for one or more installed updates." };
     }
@@ -625,8 +787,14 @@ class HaUpdateManagerPanel extends HTMLElement {
     return { required: false, source: "none", message: "No restart needed." };
   }
 
+  _isFirmware(state) {
+    return !!(state && state.attributes &&
+      String(state.attributes.device_class || "").toLowerCase() === "firmware");
+  }
+
   _stateNeedsRestart(state) {
     if (!state || !state.attributes) return false;
+    if (this._isFirmware(state)) return false;
     const attrs = state.attributes;
     const keys = [
       "restart_required",
@@ -666,6 +834,7 @@ class HaUpdateManagerPanel extends HTMLElement {
 
   _stateLooksHacs(state) {
     if (!state || !state.attributes) return false;
+    if (this._isFirmware(state)) return false;
     const attrs = state.attributes;
     const text = [
       state.entity_id,

@@ -126,7 +126,7 @@ Pull requests welcome. Please test against the latest stable HA release before s
 
 ## License
 
-MIT
+GNU General Public License v3.0 or later (GPL-3.0-or-later). See [LICENSE](LICENSE).
 
 ## Background queue (2026-12-30)
 

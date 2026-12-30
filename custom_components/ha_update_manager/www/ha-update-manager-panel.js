@@ -422,6 +422,13 @@ class HaUpdateManagerPanel extends HTMLElement {
       this.loadUpdates();
     }
     this._syncQueue();
+    if (this._loaded && !this._following && !this._running && this._updates.some((u) => u.busy)) {
+      const now = Date.now();
+      if (!this._lastLive || now - this._lastLive > 5000) {
+        this._lastLive = now;
+        this.loadUpdates(true);
+      }
+    }
     if (!this._autoChecked && this._loaded) {
       // Like refreshing an app store: once per open, ask every entity to re-check.
       this._autoChecked = true;
@@ -473,11 +480,14 @@ class HaUpdateManagerPanel extends HTMLElement {
     btn.textContent = "Check for updates";
   }
 
-  async loadUpdates() {
+  async loadUpdates(silent = false) {
     if (!this._hass) return;
     if (this._following) return;
     const area = this.shadowRoot.getElementById("main-area");
-    area.innerHTML = `<div class="loading"><div class="spinner" style="width:24px;height:24px;border-width:2px;margin:0 auto 12px"></div>Loading updates…</div>`;
+    if (!silent) {
+      area.innerHTML = `<div class="loading"><div class="spinner" style="width:24px;height:24px;border-width:2px;margin:0 auto 12px"></div>Loading updates…</div>`;
+    }
+    const prevChecked = new Map((this._updates || []).map((u) => [u.entity_id, u.checked]));
 
     const states = Object.values(this._hass.states);
     const pending = states
@@ -486,7 +496,23 @@ class HaUpdateManagerPanel extends HTMLElement {
       .map((s) => this._mk(s))
       // Fast software updates first, slow device-firmware (Zigbee OTA etc.) last.
       .sort((a, b) => (a.is_firmware ? 1 : 0) - (b.is_firmware ? 1 : 0));
+    if (silent) pending.forEach((u) => { if (!u.busy && prevChecked.has(u.entity_id)) u.checked = prevChecked.get(u.entity_id); });
     this._applyList(pending);
+    this._busyBanner();
+  }
+
+  /** Banner for updates already running in Home Assistant outside this panel's queue. */
+  _busyBanner() {
+    if (this._following || this._running) return;
+    const busy = this._updates.filter((u) => u.busy);
+    if (busy.length) {
+      const parts = busy.map((u) => u.name + (u.pct != null ? " " + Math.round(u.pct) + "%" : ""));
+      this._showPromptMsg(`${busy.length} update(s) already running in Home Assistant — you can leave this screen: ${parts.join(", ")}`);
+      this._busyMsg = true;
+    } else if (this._busyMsg) {
+      this._busyMsg = false;
+      this._hidePrompt();
+    }
   }
 
   _mk(s) {
@@ -505,6 +531,8 @@ class HaUpdateManagerPanel extends HTMLElement {
         restart_not_required: this._stateSkipsRestart(s),
         is_firmware: this._isFirmware(s),
         busy: !!s.attributes.in_progress,
+        pct: typeof s.attributes.update_percentage === "number" ? s.attributes.update_percentage : null,
+        note: s.attributes.in_progress ? "Transferring in Home Assistant…" : "",
         checked: !s.attributes.in_progress,
         status: "pending",
     });
@@ -570,7 +598,7 @@ class HaUpdateManagerPanel extends HTMLElement {
         <div class="item-info">
           <div class="item-name">${u.name}</div>
           <div class="item-ver">${u.current} &rarr; <strong>${u.latest}</strong></div>
-          ${u.status === "updating" && u.is_firmware ? `<div class="item-sub">${u.note || "Waiting for device…"}</div><div class="row-bar"><div style="width:${u.pct || 0}%"></div></div>` : ""}
+          ${(u.status === "updating" || u.busy) && u.is_firmware ? `<div class="item-sub">${u.note || "Waiting for device…"}</div><div class="row-bar"><div style="width:${u.pct || 0}%"></div></div>` : ""}
         </div>
         ${this._badge(u)}
       </div>`;

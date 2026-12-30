@@ -317,7 +317,7 @@ tpl.innerHTML = `
   <ha-icon icon="mdi:update"></ha-icon>
   <h1>Update Manager</h1>
   <span class="header-badge" id="hdr-badge" style="display:none"></span>
-  <button class="refresh-btn" id="refresh-btn" onclick="this.getRootNode().host.loadUpdates()">Refresh</button>
+  <button class="refresh-btn" id="refresh-btn" onclick="this.getRootNode().host.refreshAll()">Check for updates</button>
 </div>
 
 <div class="content">
@@ -430,6 +430,42 @@ class HaUpdateManagerPanel extends HTMLElement {
     this.shadowRoot.getElementById("mode-step").classList.toggle("active", m === "step");
     this.shadowRoot.getElementById("run-label").textContent =
       m === "auto" ? "Install selected" : "Start step-through";
+  }
+
+  /**
+   * Ask every update entity to re-check for a new version, then reload the
+   * list. If a background queue is running, newly found updates are appended
+   * to it so everything finishes in one run with a single restart prompt.
+   */
+  async refreshAll() {
+    if (!this._hass) return;
+    const btn = this.shadowRoot.getElementById("refresh-btn");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.textContent = "Checking…";
+    try {
+      if (this._hass.services && this._hass.services.ha_update_manager && this._hass.services.ha_update_manager.check_updates) {
+        await this._hass.callService("ha_update_manager", "check_updates", {});
+      }
+      await this._delay(2500);
+      const q = this._hass.states["ha_update_manager.queue"];
+      if (q && (q.state === "running" || q.state === "paused")) {
+        const inQ = new Set((q.attributes.items || []).map((i) => i.entity_id));
+        const fresh = Object.values(this._hass.states)
+          .filter((s) => s.entity_id.startsWith("update.") && s.state === "on" &&
+            !s.attributes.in_progress && !inQ.has(s.entity_id))
+          .map((s) => s.entity_id);
+        if (fresh.length) {
+          await this._hass.callService("ha_update_manager", "add_to_queue", { entity_ids: fresh });
+        }
+      } else {
+        await this.loadUpdates();
+      }
+    } catch (e) {
+      this._log("✗ Check for updates: " + (e.message || e), "err");
+    }
+    btn.disabled = false;
+    btn.textContent = "Check for updates";
   }
 
   async loadUpdates() {

@@ -47,3 +47,17 @@ skip_current:
 ack_queue:
   name: Acknowledge finished queue
   description: Clear a finished queue's results.
+
+add_to_queue:
+  name: Add to queue
+  description: Append update entities to a running queue.
+  fields:
+    entity_ids:
+      name: Entity IDs
+      required: true
+      selector:
+        object:
+
+check_updates:
+  name: Check for updates
+  description: Ask every update entity to re-check for new versions now.

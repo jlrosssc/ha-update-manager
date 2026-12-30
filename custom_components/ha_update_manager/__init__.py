@@ -33,7 +33,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 "url_path": PANEL_URL,
                 "embed_iframe": False,
                 "trust_external": False,
-                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20261230-bgqueue",
+                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20261230-checkall",
             }
         },
         require_admin=False,
@@ -121,6 +121,34 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         task.add_done_callback(bg_tasks.discard)
         return task
 
+    def build_item(eid: str):
+        st = hass.states.get(eid)
+        if st is None or not eid.startswith("update."):
+            return None
+        a = st.attributes
+        low = (eid + " " + str(a.get("title") or "")).lower()
+        is_fw = str(a.get("device_class") or "").lower() == "firmware"
+        is_core = any(k in low for k in (
+            "home_assistant_core", "home_assistant_supervisor",
+            "home_assistant_operating_system", "home assistant core",
+            "home assistant supervisor", "home assistant operating system"))
+        return {
+            "entity_id": eid,
+            "name": a.get("friendly_name", eid),
+            "current": a.get("installed_version") or a.get("current_version") or "?",
+            "latest": a.get("latest_version") or "?",
+            "picture": a.get("entity_picture") or "",
+            "is_firmware": is_fw,
+            "is_core": is_core,
+            "status": "pending",
+            "pct": None,
+            "note": "",
+        }
+
+    def rank(item: dict) -> int:
+        # normal updates, then slow device firmware, then Core/OS (they restart HA)
+        return 2 if item.get("is_core") else 1 if item.get("is_firmware") else 0
+
     async def install_one(item: dict) -> str:
         """Start one install and follow the entity until done/stalled/skipped."""
         eid = item["entity_id"]
@@ -184,7 +212,11 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
 
     async def run_queue() -> None:
         try:
-            for item in q["items"]:
+            while True:
+                pending = [(rank(i), n, i) for n, i in enumerate(q["items"]) if i["status"] == "pending"]
+                if not pending:
+                    break
+                item = min(pending, key=lambda t: (t[0], t[1]))[2]
                 # pause gate (between devices only)
                 while q["paused"] and not q["cancel"]:
                     if q["state"] != "paused":
@@ -244,29 +276,49 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             qlog("A queue is already running; ignoring new request.", "err")
             publish()
             return
-        items = []
-        for eid in call.data.get("entity_ids", []):
-            st = hass.states.get(eid)
-            if st is None or not eid.startswith("update."):
-                continue
-            a = st.attributes
-            items.append({
-                "entity_id": eid,
-                "name": a.get("friendly_name", eid),
-                "current": a.get("installed_version") or a.get("current_version") or "?",
-                "latest": a.get("latest_version") or "?",
-                "picture": a.get("entity_picture") or "",
-                "is_firmware": str(a.get("device_class") or "").lower() == "firmware",
-                "status": "pending",
-                "pct": None,
-                "note": "",
-            })
-        # quick software updates first, slow device firmware last
-        items.sort(key=lambda i: 1 if i["is_firmware"] else 0)
+        items = [b for b in (build_item(e) for e in call.data.get("entity_ids", [])) if b]
+        items.sort(key=rank)
         q.update(state="running", items=items, log=[], skip=False, cancel=False, paused=False)
         qlog(f"Queue started: {len(items)} update(s). Runs in Home Assistant — you can close the app.", "inf")
         publish()
         q["task"] = spawn(run_queue(), "ha_update_manager queue")
+
+    async def handle_add_to_queue(call: ServiceCall) -> None:
+        """Append newly found updates to a running/paused queue (single restart at the end)."""
+        if q["state"] not in ("running", "paused"):
+            return
+        have = {i["entity_id"] for i in q["items"]}
+        added = []
+        for eid in call.data.get("entity_ids", []):
+            if eid in have:
+                continue
+            b = build_item(eid)
+            if b:
+                q["items"].append(b)
+                added.append(b["name"])
+        if added:
+            qlog(f"Added to queue: {', '.join(added)}", "inf")
+            publish()
+
+    async def handle_check_updates(call: ServiceCall) -> None:
+        """Ask every update entity to re-check for a new version now."""
+        ids = [
+            s.entity_id for s in hass.states.async_all("update")
+            if s.state not in ("unavailable",) and not s.attributes.get("in_progress")
+        ]
+        if not ids:
+            return
+        try:
+            await asyncio.wait_for(
+                hass.services.async_call(
+                    "homeassistant", "update_entity", {"entity_id": ids}, blocking=True
+                ),
+                timeout=120,
+            )
+        except asyncio.TimeoutError:
+            _LOGGER.warning("check_updates: some entities did not answer within 120 s")
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("check_updates: %s", exc)
 
     async def handle_skip_current(call: ServiceCall) -> None:
         q["skip"] = True
@@ -293,6 +345,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     for name, fn in (
         ("start_queue", handle_start_queue),
         ("skip_current", handle_skip_current),
+        ("add_to_queue", handle_add_to_queue),
+        ("check_updates", handle_check_updates),
         ("pause_queue", handle_pause_queue),
         ("resume_queue", handle_resume_queue),
         ("cancel_queue", handle_cancel_queue),

@@ -422,6 +422,11 @@ class HaUpdateManagerPanel extends HTMLElement {
       this.loadUpdates();
     }
     this._syncQueue();
+    if (!this._autoChecked && this._loaded) {
+      // Like refreshing an app store: once per open, ask every entity to re-check.
+      this._autoChecked = true;
+      setTimeout(() => this.refreshAll(), 1500);
+    }
   }
 
   setMode(m) {

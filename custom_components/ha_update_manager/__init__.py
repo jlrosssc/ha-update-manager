@@ -33,7 +33,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 "url_path": PANEL_URL,
                 "embed_iframe": False,
                 "trust_external": False,
-                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20261230-checkall",
+                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20261230-settle",
             }
         },
         require_admin=False,
@@ -95,7 +95,8 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     # State is published as ha_update_manager.queue (idle/running/paused/finished).
     # ------------------------------------------------------------------
     q = {"state": "idle", "items": [], "log": [], "skip": False,
-         "cancel": False, "paused": False, "task": None}
+         "cancel": False, "paused": False, "task": None,
+         "passes": 0, "known": set()}
     bg_tasks: set = set()
 
     def publish() -> None:
@@ -215,7 +216,33 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             while True:
                 pending = [(rank(i), n, i) for n, i in enumerate(q["items"]) if i["status"] == "pending"]
                 if not pending:
-                    break
+                    # Before finishing, re-check everything: finishing one update
+                    # often reveals the next (dependencies, firmware chains, HACS).
+                    # Pull those in now so only ONE restart is needed at the end.
+                    if q["cancel"] or q["passes"] >= 3:
+                        break
+                    q["passes"] += 1
+                    qlog(f"Checking for newly available updates (pass {q['passes']}/3)…", "inf")
+                    publish()
+                    await do_check()
+                    await asyncio.sleep(10)
+                    have = {i["entity_id"] for i in q["items"]}
+                    fresh = [
+                        st.entity_id for st in hass.states.async_all("update")
+                        if st.state == "on" and not st.attributes.get("in_progress")
+                        and st.entity_id not in have and st.entity_id not in q["known"]
+                    ]
+                    added = []
+                    for eid in fresh:
+                        b = build_item(eid)
+                        if b:
+                            q["items"].append(b)
+                            added.append(b["name"])
+                    if not added:
+                        break
+                    qlog(f"Found {len(added)} more: {', '.join(added)}", "inf")
+                    publish()
+                    continue
                 item = min(pending, key=lambda t: (t[0], t[1]))[2]
                 # pause gate (between devices only)
                 while q["paused"] and not q["cancel"]:
@@ -278,7 +305,12 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             return
         items = [b for b in (build_item(e) for e in call.data.get("entity_ids", [])) if b]
         items.sort(key=rank)
-        q.update(state="running", items=items, log=[], skip=False, cancel=False, paused=False)
+        # everything the user could see as pending right now; the end-of-queue
+        # re-check only adds entities that were NOT already visible (so items the
+        # user deliberately unticked are never pulled in).
+        known = {st.entity_id for st in hass.states.async_all("update") if st.state == "on"}
+        q.update(state="running", items=items, log=[], skip=False, cancel=False,
+                 paused=False, passes=0, known=known)
         qlog(f"Queue started: {len(items)} update(s). Runs in Home Assistant — you can close the app.", "inf")
         publish()
         q["task"] = spawn(run_queue(), "ha_update_manager queue")
@@ -300,7 +332,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             qlog(f"Added to queue: {', '.join(added)}", "inf")
             publish()
 
-    async def handle_check_updates(call: ServiceCall) -> None:
+    async def do_check() -> None:
         """Ask every update entity to re-check for a new version now."""
         ids = [
             s.entity_id for s in hass.states.async_all("update")
@@ -319,6 +351,9 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             _LOGGER.warning("check_updates: some entities did not answer within 120 s")
         except Exception as exc:  # noqa: BLE001
             _LOGGER.warning("check_updates: %s", exc)
+
+    async def handle_check_updates(call: ServiceCall) -> None:
+        await do_check()
 
     async def handle_skip_current(call: ServiceCall) -> None:
         q["skip"] = True

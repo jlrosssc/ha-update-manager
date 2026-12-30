@@ -33,7 +33,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 "url_path": PANEL_URL,
                 "embed_iframe": False,
                 "trust_external": False,
-                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20261230-busyview",
+                "js_url": f"/local/ha_update_manager/ha-update-manager-panel.js?v=20261230-retry",
             }
         },
         require_admin=False,
@@ -216,6 +216,21 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             while True:
                 pending = [(rank(i), n, i) for n, i in enumerate(q["items"]) if i["status"] == "pending"]
                 if not pending:
+                    # One automatic retry for anything that errored or stalled
+                    # (sleepy Zigbee devices often miss the first attempt).
+                    if not q["cancel"]:
+                        failed = [i for i in q["items"]
+                                  if i["status"] in ("error", "timeout") and i.get("attempts", 1) < 2]
+                        if failed:
+                            qlog(f"Retrying {len(failed)} that did not finish: {', '.join(i['name'] for i in failed)} (in 30 s)", "inf")
+                            publish()
+                            await asyncio.sleep(30)
+                            for i in failed:
+                                i["status"] = "pending"
+                                i["note"] = "Retrying…"
+                                i["pct"] = None
+                            publish()
+                            continue
                     # Before finishing, re-check everything: finishing one update
                     # often reveals the next (dependencies, firmware chains, HACS).
                     # Pull those in now so only ONE restart is needed at the end.
@@ -258,6 +273,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 if q["cancel"]:
                     break
                 q["skip"] = False
+                item["attempts"] = item.get("attempts", 0) + 1
                 item["status"] = "updating"
                 item["pct"], item["note"] = None, "Waiting for device to accept the update…"
                 qlog(f"Installing {item['name']}…", "inf")
@@ -297,6 +313,22 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             q["paused"] = False
             qlog("Queue finished.", "ok")
             publish()
+            try:
+                n_ok = sum(1 for i in q["items"] if i["status"] == "done")
+                bad = [i["name"] for i in q["items"] if i["status"] in ("error", "timeout")]
+                msg = f"{n_ok} of {len(q['items'])} update(s) installed."
+                if bad:
+                    msg += " Needs attention: " + ", ".join(bad) + "."
+                if bad:
+                    msg += " (each was retried once.)"
+                msg += " Open Update Manager to review / restart if needed."
+                await hass.services.async_call(
+                    "persistent_notification", "create",
+                    {"title": "Update Manager finished", "message": msg,
+                     "notification_id": "ha_update_manager_done"},
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     async def handle_start_queue(call: ServiceCall) -> None:
         if q["state"] in ("running", "paused"):

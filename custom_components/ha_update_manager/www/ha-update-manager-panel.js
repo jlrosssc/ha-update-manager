@@ -229,6 +229,21 @@ tpl.innerHTML = `
     font-size: 11px;
     cursor: pointer;
   }
+  .status-card {
+    display: none;
+    margin-bottom: 16px;
+    padding: 14px 16px;
+    border-radius: 10px;
+    border: 1px solid var(--primary-color);
+    background: rgba(var(--rgb-primary-color, 33,150,243), 0.08);
+  }
+  .status-card.show { display: block; }
+  .status-card.paused { border-color: var(--warning-color, #ff9800); background: rgba(255,152,0,0.10); }
+  .status-card.fin { border-color: #2e7d32; background: rgba(46,125,50,0.08); }
+  .st-title { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+  .st-sub { font-size: 12px; color: var(--secondary-text-color); margin-top: 4px; line-height: 1.5; }
+  .st-bar { height: 8px; background: var(--divider-color); border-radius: 4px; margin-top: 10px; overflow: hidden; }
+  .st-bar > div { height: 100%; background: var(--primary-color); transition: width .5s; }
   .item-sub { font-size: 11px; color: var(--secondary-text-color); margin-top: 2px; }
   .row-bar { height: 3px; background: var(--divider-color); border-radius: 2px; margin-top: 5px; overflow: hidden; }
   .row-bar > div { height: 100%; background: var(--primary-color); transition: width .5s; }
@@ -331,6 +346,8 @@ tpl.innerHTML = `
     </button>
   </div>
 
+  <div class="status-card" id="status-card"></div>
+
   <div class="stats-row" id="stats-row" style="display:none">
     <div class="stat-card">
       <div class="stat-n" id="s-sel">0</div>
@@ -360,6 +377,7 @@ tpl.innerHTML = `
       <button class="text-btn" onclick="this.getRootNode().host.selNone()">Select none</button>
     </div>
     <button class="text-btn" id="pause-btn" style="display:none" onclick="this.getRootNode().host.togglePause()">Pause</button>
+    <button class="text-btn" id="retry-btn" style="display:none" onclick="this.getRootNode().host.retryFailed()">Retry failed</button>
     <button class="text-btn" id="stop-btn" style="display:none;color:#c62828" onclick="this.getRootNode().host.stopQueue()">Stop</button>
     <button class="primary-btn" id="run-btn" onclick="this.getRootNode().host.startRun()">
       <span id="run-icon">&#9660;</span>
@@ -501,10 +519,45 @@ class HaUpdateManagerPanel extends HTMLElement {
     this._busyBanner();
   }
 
+  /** Big, always-visible status: what is updating right now and how far along. */
+  _renderStatus(state, a) {
+    const card = this.shadowRoot.getElementById("status-card");
+    const sp = `<span class="spinner" style="width:14px;height:14px;border-width:2px"></span>`;
+    let html = "", cls = "";
+    if (state === "running" || state === "paused") {
+      const items = this._updates;
+      const total = items.length;
+      const done = items.filter((u) => u.status === "done").length;
+      const issues = items.filter((u) => u.status === "error" || u.status === "timeout").length;
+      const cur = items.find((u) => u.status === "updating");
+      const pct = cur && cur.pct != null ? Math.round(cur.pct) : null;
+      const paused = state === "paused";
+      cls = paused ? "paused" : "";
+      const idx = cur ? items.indexOf(cur) + 1 : done + 1;
+      html = `<div class="st-title">${paused ? "&#9208; Paused" : sp + " Updating " + (cur ? cur.name : "…")}${pct != null && !paused ? " — " + pct + "%" : ""}</div>
+        <div class="st-sub">${cur ? cur.note || "" : ""}<br>
+        Device ${Math.min(idx, total)} of ${total} &middot; ${done} done${issues ? " &middot; " + issues + " need attention" : ""}${a && a.pause_requested && !paused ? " &middot; pausing after this one" : ""}<br>
+        Running in Home Assistant — safe to leave this screen or close the app.</div>
+        <div class="st-bar"><div style="width:${Math.round(((done + (pct || 0) / 100) / Math.max(1, total)) * 100)}%"></div></div>`;
+    } else if (state === "finished") {
+      const done = this._updates.filter((u) => u.status === "done").length;
+      const bad = this._updates.filter((u) => u.status === "error" || u.status === "timeout").length;
+      cls = "fin";
+      html = `<div class="st-title">&#10003; Finished — ${done} installed${bad ? ", " + bad + " need attention" : ""}</div>`;
+    } else if (state === "busy") {
+      const busy = this._updates.filter((u) => u.busy);
+      html = busy.map((u) => `<div class="st-title">${sp} ${u.name}${u.pct != null ? " — " + Math.round(u.pct) + "%" : ""}</div>`).join("") +
+        `<div class="st-sub">Update in progress in Home Assistant — safe to leave this screen.</div>`;
+    }
+    card.className = "status-card" + (html ? " show " : " ") + cls;
+    card.innerHTML = html;
+  }
+
   /** Banner for updates already running in Home Assistant outside this panel's queue. */
   _busyBanner() {
     if (this._following || this._running) return;
     const busy = this._updates.filter((u) => u.busy);
+    this._renderStatus(busy.length ? "busy" : "idle", null);
     if (busy.length) {
       const parts = busy.map((u) => u.name + (u.pct != null ? " " + Math.round(u.pct) + "%" : ""));
       this._showPromptMsg(`${busy.length} update(s) already running in Home Assistant — you can leave this screen: ${parts.join(", ")}`);
@@ -614,6 +667,8 @@ class HaUpdateManagerPanel extends HTMLElement {
     }
     if (u.status === "timeout")
       return `<span class="badge b-wait">&#9203; Still running</span>`;
+    if (this._following && u.status === "pending")
+      return `<span class="badge b-wait">Queued</span>`;
     if (u.busy && u.status === "pending")
       return `<span class="badge b-upd"><span class="spinner"></span> In progress${u.pct != null ? " " + Math.round(u.pct) + "%" : ""}</span>`;
     if (u.status === "done")
@@ -696,6 +751,13 @@ class HaUpdateManagerPanel extends HTMLElement {
     this._svc(paused ? "resume_queue" : "pause_queue");
   }
 
+  async retryFailed() {
+    const ids = this._updates.filter((u) => u.status === "error" || u.status === "timeout").map((u) => u.entity_id);
+    if (!ids.length) return;
+    try { await this._hass.callService("ha_update_manager", "start_queue", { entity_ids: ids }); }
+    catch (e) { this._log("✗ Retry: " + (e.message || e), "err"); }
+  }
+
   stopQueue() { this._svc("cancel_queue"); }
 
   _setFollowUi(on) {
@@ -703,6 +765,7 @@ class HaUpdateManagerPanel extends HTMLElement {
     $("mode-row").style.display = on ? "none" : (this._updates.length ? "flex" : "none");
     $("stop-btn").style.display = on ? "" : "none";
     $("pause-btn").style.display = on ? "" : "none";
+    if (!on) $("retry-btn").style.display = "none";
   }
 
   /** Mirror the server-side queue (ha_update_manager.queue) into the panel. */
@@ -716,6 +779,7 @@ class HaUpdateManagerPanel extends HTMLElement {
         this._following = false;
         this._running = false;
         this._setFollowUi(false);
+        this._renderStatus("idle", null);
         const rb = this.shadowRoot.getElementById("run-btn");
         rb.innerHTML = `&#9660; <span id="run-label">Install selected</span>`;
         this.loadUpdates();
@@ -737,6 +801,7 @@ class HaUpdateManagerPanel extends HTMLElement {
     });
     this._applyList(list);
     this._setFollowUi(true);
+    this._renderStatus(state, a);
 
     const done = list.filter((u) => u.status === "done").length;
     const fin = list.filter((u) => u.status !== "pending" && u.status !== "updating").length;
@@ -764,6 +829,7 @@ class HaUpdateManagerPanel extends HTMLElement {
       pb.textContent = paused || a.pause_requested ? "Resume" : "Pause";
       if (a.pause_requested && !paused) pb.textContent = "Resume (pausing after current)";
       sb.disabled = false;
+      this.shadowRoot.getElementById("retry-btn").style.display = "none";
       this._showPromptMsg(paused
         ? "Paused. The device in progress keeps going; nothing new starts until you press Resume. Closing the app is fine."
         : "Running in Home Assistant — you can close this app. Restarting Home Assistant stops the queue.");
@@ -773,6 +839,10 @@ class HaUpdateManagerPanel extends HTMLElement {
       rb.innerHTML = "Finished";
       pb.style.display = "none";
       sb.style.display = "none";
+      const nbad = list.filter((u) => u.status === "error" || u.status === "timeout").length;
+      const rtb = this.shadowRoot.getElementById("retry-btn");
+      rtb.style.display = nbad ? "" : "none";
+      rtb.textContent = "Retry failed (" + nbad + ")";
       this._posting = true;
       this._postQueue(done)
         .catch(() => {})
